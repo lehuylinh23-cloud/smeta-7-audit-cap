@@ -82,6 +82,13 @@ body:has(.modal-bg){overflow:hidden}
 @media(max-width:830px){.main-nav{flex-wrap:wrap}.side-info{display:block;margin-top:8px;border:0;padding:0}.side-info>.side-caption,.side-info>span{display:none}.side-account{display:flex;align-items:center;justify-content:space-between;border:0;padding:0;margin:0}.side-account>span{display:none}.side-account>a{margin:0}.auditbar .audit-actions{align-self:center}.access-card{padding:22px}}
 
 .auth-form{display:grid;gap:9px;margin-top:18px}.auth-form label{font-size:13px;font-weight:650;color:#334155;margin-top:5px}.auth-form input{width:100%;padding:11px;border:1px solid #cbd5e1;border-radius:7px;font-size:15px}.auth-form button.primary{width:100%;margin-top:10px}.auth-switch{width:100%;border:0;background:transparent;color:#08746d;font-size:13px;margin-top:14px;cursor:pointer}.auth-hint{font-size:12px;color:#67788b;line-height:1.4}.auth-form details{border:1px solid #dce5e9;padding:10px;border-radius:8px}.auth-form details summary{font-size:12px;color:#64748b;cursor:pointer}.auth-form details input{margin-top:8px}.access-card{max-width:460px;width:min(100%,460px)}
+
+.translation-preview{border:1px solid #cbd8e0;border-radius:8px;padding:12px;background:#f8fbfc;min-height:92px;overflow-wrap:anywhere}
+.translation-value,.trans-text{white-space:pre-wrap;overflow-wrap:anywhere}
+.translation-label{font-size:11px;color:#657987;margin-bottom:6px;font-weight:650}
+.translation-original{margin:8px 0 12px}
+.translation-original summary{font-size:12px;color:#08735f;cursor:pointer;margin-bottom:6px}
+.trans-text::after{content:attr(data-trans-note);display:block;font-size:11px;font-weight:400;color:#657987;line-height:1.35;margin-top:4px}
 </style></head><body><div id="accessGate" class="hidden"></div><div class="app hidden"><aside id="sidebar" class="side"></aside><main class="main"><header class="top"><div id="heading"><h1>SMETA 7.0</h1></div><div class="languages" id="languages"></div></header><div class="card auditbar" id="auditbar"></div><section class="metrics" id="metrics"></section><div id="content"><div class="card">Đang kết nối SMETA 7.0…</div></div></main></div><div id="drawer" class="hidden"></div><dialog id="newdialog"></dialog><div id="toast" class="hidden"></div><script>const API_BASE = "https://dkkwgjjbmjpqyzwhezvx.supabase.co/functions/v1/smeta7-audit";
 const PUBLIC_KEY = "sb_publishable_eUsi7Z_hRb251b0trYNvSw_klvONsXH";
 let sessionToken=sessionStorage.getItem("smeta7-session")||"";
@@ -100,11 +107,110 @@ function toast(m,isError=false){const t=$("toast");t.textContent=m;t.className="
 async function rawApi(path,opts={}){let headers=new Headers(opts.headers||{});headers.set("apikey",PUBLIC_KEY);if(sessionToken)headers.set("X-SMETA-Session",sessionToken);return fetch(API_BASE+path,{...opts,headers,cache:"no-store",credentials:"omit"});}
 async function api(path,opts={}){const res=await rawApi(path,opts);const data=await res.json().catch(()=>({error:"SERVER_ERROR"}));if(!res.ok)throw new Error(data.error||"SERVER_ERROR");return data}
 async function viewEvidence(id){const f=fileMap.get(id),inline=/^(image\/(jpeg|png|gif|webp|bmp)|application\/pdf)$/.test(f?.mime||"");let tab=inline?window.open("about:blank","_blank"):null;if(tab)tab.opener=null;try{const r=await rawApi("/api/file/"+encodeURIComponent(id));if(!r.ok)throw Error("UPLOAD_INVALID");const blob=await r.blob(),url=URL.createObjectURL(blob);if(tab)tab.location.replace(url);else{let a=document.createElement("a");a.href=url;a.download=f?.filename||"evidence";a.click()}setTimeout(()=>URL.revokeObjectURL(url),180000)}catch(e){if(tab)tab.close();report(e)}}
-async function logoutAccount(){const old=sessionToken;try{if(old)await send("/api/logout","POST",{})}catch{}finally{sessionToken="";sessionStorage.removeItem("smeta7-session");account={state:"anonymous"};authMode="login";await checkAccount()}}
+async function logoutAccount(){const old=sessionToken;try{if(old)await send("/api/logout","POST",{})}catch{}finally{sessionToken="";sessionStorage.removeItem("smeta7-session");account={state:"anonymous"};clearTranslationMemory();authMode="login";await checkAccount()}}
 
 const send=(path,method,body)=>api(path,{method,headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
 function report(e){toast(errs()[e.message]||e.message,true)}
-function setLang(next){lang=next;localStorage.setItem("smeta-lang",lang);if(account?.state!=="approved"){renderGate();return}render();if(opened)renderDrawer()}
+
+/* Private, on-device translation of user-authored audit descriptions.
+   Originals remain in draft / server records; translations are display-only. */
+const localTranslators=new Map(),localTranslations=new Map(),pendingTranslations=new Map();
+const translationAttempts=new WeakMap();
+let translationEpoch=0,translationScanQueued=false;
+function translationMessage(state){
+ return state==="waiting"?L("Đang dịch…","Translating…","正在翻译…"):
+ state==="download"?L("Đang chuẩn bị gói ngôn ngữ…","Preparing language pack…","正在准备语言包…"):
+ state==="ready"?L("Đã dịch tự động","Machine translated","机器翻译"):
+ L("Bản gốc tiếng Việt · chưa dịch (chọn lại ngôn ngữ hoặc dùng Chrome hỗ trợ dịch)","Vietnamese original · translation unavailable (select the language again or use supported Chrome)","越南语原文 · 暂未翻译（重新选择语言或使用支持翻译的 Chrome）");
+}
+function getLocalTranslator(target,gesture=false){
+ if(target==="vi")return Promise.resolve(null);
+ if(localTranslators.has(target))return localTranslators.get(target);
+ const options={sourceLanguage:"vi",targetLanguage:target};
+ if(!globalThis.Translator?.create)return Promise.reject(new Error("TRANSLATOR_UNAVAILABLE"));
+ const p=(async()=>{
+  // Start creation within the language button's user gesture, enabling first-time model downloads.
+  if(gesture)return await globalThis.Translator.create(options);
+  const availability=await globalThis.Translator.availability(options);
+  if(availability!=="available"&&availability!=="downloading")throw new Error("TRANSLATOR_ACTIVATION_REQUIRED");
+  return await globalThis.Translator.create(options);
+ })();
+ localTranslators.set(target,p);
+ p.catch(()=>{if(localTranslators.get(target)===p)localTranslators.delete(target)});
+ return p;
+}
+async function translateOriginal(source,target){
+ source=String(source??"");
+ if(!source.trim()||target==="vi")return source;
+ const key=JSON.stringify([target,source]);
+ if(localTranslations.has(key))return localTranslations.get(key);
+ if(pendingTranslations.has(key))return pendingTranslations.get(key);
+ const epoch=translationEpoch;
+ const task=(async()=>{
+  const translator=await getLocalTranslator(target);
+  const value=await translator.translate(source);
+  if(!value?.trim())throw new Error("EMPTY_TRANSLATION");
+  if(epoch===translationEpoch){
+   localTranslations.set(key,value);
+   if(localTranslations.size>2500)localTranslations.delete(localTranslations.keys().next().value);
+  }
+  return value;
+ })();
+ pendingTranslations.set(key,task);
+ try{return await task}finally{if(pendingTranslations.get(key)===task)pendingTranslations.delete(key)}
+}
+function translatedText(source){
+ source=String(source??"");
+ if(lang==="vi"||!source.trim())return E(source);
+ return '<span class="trans-text" data-translate="'+E(source)+'" data-trans-note="'+E(translationMessage("waiting"))+'" aria-live="polite">'+E(source)+'</span>';
+}
+function editableOriginal(key,placeholder=""){
+ const original=String(draft[key]??"");
+ const field='<textarea '+(key==="finding"?'id="finding" ':"")+'data-original-field="'+key+'" oninput="editOriginal(this)" placeholder="'+E(placeholder)+'">'+E(original)+'</textarea>';
+ if(lang==="vi")return field;
+ return '<div class="translation-preview" data-preview-for="'+key+'"><div class="translation-label">'+E(L("Bản dịch tự động","Automatic translation","自动翻译"))+'</div><div class="translation-value">'+(original.trim()?translatedText(original):'<span class="muted">'+E(L("Chưa có nội dung","No content yet","暂无内容"))+'</span>')+'</div></div><details class="translation-original" '+(!original.trim()?"open":"")+'><summary>'+E(L("Sửa nội dung gốc tiếng Việt","Edit original Vietnamese text","编辑越南语原文"))+'</summary>'+field+'</details>';
+}
+function editOriginal(input){
+ const key=input.dataset.originalField;
+ if(!draft||!["finding","cap_root","cap_action"].includes(key))return;
+ draft[key]=input.value;
+ const preview=document.querySelector('[data-preview-for="'+key+'"] .translation-value');
+ if(preview){clearTimeout(input._translationTimer);const value=input.value;preview.textContent=value;input._translationTimer=setTimeout(()=>{
+  if(preview.isConnected&&draft?.[key]===value){preview.innerHTML=value.trim()?translatedText(value):'<span class="muted">'+E(L("Chưa có nội dung","No content yet","暂无内容"))+'</span>';scanTranslations()}
+ },450)}
+}
+function scanTranslations(force=false){
+ if(lang==="vi"||account?.state!=="approved")return;
+ const target=lang;
+ for(const el of document.querySelectorAll("[data-translate]")){
+  const source=el.dataset.translate,signature=JSON.stringify([target,source,translationEpoch]);
+  if(!force&&translationAttempts.get(el)===signature)continue;
+  translationAttempts.set(el,signature);el.dataset.transNote=translationMessage("waiting");
+  translateOriginal(source,target).then(value=>{
+   if(el.isConnected&&lang===target&&translationAttempts.get(el)===signature){
+    el.textContent=value;el.dataset.transNote=translationMessage("ready");el.title=source;
+   }
+  }).catch(()=>{
+   if(el.isConnected&&lang===target&&translationAttempts.get(el)===signature){
+    el.textContent=source;el.dataset.transNote=translationMessage("failed");
+   }
+  });
+ }
+}
+function queueTranslationScan(){
+ if(translationScanQueued)return;translationScanQueued=true;
+ queueMicrotask(()=>{translationScanQueued=false;scanTranslations()});
+}
+function clearTranslationMemory(){
+ translationEpoch++;localTranslations.clear();pendingTranslations.clear();
+}
+function setLang(next){
+ if(!["vi","en","zh"].includes(next))return;
+ lang=next;localStorage.setItem("smeta-lang",lang);
+ if(account?.state!=="approved"){renderGate();return}
+ if(next!=="vi")getLocalTranslator(next,true).catch(()=>{});
+ render();if(opened)renderDrawer();scanTranslations(true);
+}
 const dateFormat=d=>d?new Intl.DateTimeFormat(lang==="vi"?"vi-VN":lang==="zh"?"zh-CN":"en-GB",{dateStyle:"medium"}).format(new Date(d+"T00:00:00")):"—";
 const title=()=>view==="members"?L("Quản lý tài khoản","Account management","账户管理"):view==="overview"?L("Tổng quan đánh giá","Audit overview","审核概览"):view==="cap"?L("Kế hoạch khắc phục (CAP)","Corrective action plan","整改计划（CAP）"):L("Đánh giá SMETA 7.0","SMETA 7.0 assessment","SMETA 7.0 审核");
 const questions=c=>L("Có phát hiện vấn đề sau đây không?","Is the following issue present?","是否发现以下问题？");
@@ -174,7 +280,7 @@ function renderTable(){
  $("content").innerHTML='<section class="assessment-top card"><div class="section-title"><div><h2>'+E(L("Chọn điều khoản","Select audit clause","选择审核条款"))+'</h2></div><button class="small" onclick="exportCSV()">'+E(L("Xuất toàn bộ CSV","Export all CSV","导出全部CSV"))+'</button></div><div class="assessment-picker"><div><select aria-label="'+E(L("Điều khoản","Audit clause","审核条款"))+'" onchange="selectClause(this.value)">'+window.clauseList.map((c,i)=>'<option value="'+i+'" '+(c.en===clause?"selected":"")+'>'+E(tr(c))+'</option>').join("")+'</select></div><div class="clause-progress"><div class="muted">'+E(L("Tiến độ điều khoản","Clause progress","条款进度"))+' <b>'+cs.n+'/'+cs.total+'</b></div>'+ring(cs.pct)+'</div></div><div style="margin-top:14px">'+searchControl()+'</div></section><div class="assessment-layout"><aside class="card wr-panel"><div class="wr-heading"><h3>'+E(L("Yêu cầu (WR)","Requirements (WR)","要求（WR）"))+'</h3><span class="muted">'+wrs.length+'</span></div><div class="wr-list">'+wrNav+'</div></aside><section class="card list-card checks-panel"><div class="section-title"><div><h2>'+E(search?L("Kết quả tìm kiếm","Search results","搜索结果"):L("Câu hỏi đánh giá","Assessment checks","审核问题"))+'</h2><p class="muted">'+(search?list.length+' '+E(L("kết quả phù hợp","matching checks","匹配项")):ws.n+' / '+ws.total+' '+E(L("đã đánh giá","assessed","已审核")))+'</p></div></div>'+(!search?reqHTML:"")+'<div class="question-toolbar"><span class="muted">'+E(L("Có phát hiện vấn đề này không?","Is this issue present?","是否发现该问题？"))+'</span>'+filterControls()+'</div><div id="results">'+checkList(list,pages)+'</div></section></div>';
 }
 function checkList(list,pages){return '<div class="check-list">'+list.slice((page-1)*12,page*12).map(c=>{const r=records.get(c.key);return '<article class="check-row"><div class="check-text"><div class="check-meta"><span>'+E(c.wr+' · #'+c.id+(c.key.endsWith(":2")?" · 2":""))+'</span>'+badge(c.severity,"sev")+'</div><div class="question">'+E(tr(c.issue))+'</div><span class="sub">'+E(tr(c.category))+'</span></div><div class="check-action">'+badge(r?.result||"unchecked")+'<button class="small '+(!r?"action-primary":"")+'" onclick="openCheck(\''+E(c.key)+'\',\'finding\')">'+E(r?L("Xem / sửa","View / edit","查看 / 编辑"):L("Đánh giá","Assess","审核"))+'</button></div></article>'}).join("")+(list.length?"":'<div class="empty">'+E(L("Không có câu hỏi phù hợp.","No matching checks.","没有匹配检查项。"))+'</div>')+'</div>'+pager(list,pages)}
-function capTable(list,pages){return '<div class="table-wrap"><table class="table cap-table"><thead><tr>'+[L("Finding / Mã WR","Finding / WR","问题 / WR"),L("Mức độ","Criticality","严重程度"),L("Người phụ trách","Owner","负责人"),L("Hạn cải thiện","Due date","整改期限"),L("Trạng thái","Status","状态"),""].map(h=>'<th>'+E(h)+'</th>').join("")+'</tr></thead><tbody>'+list.slice((page-1)*12,page*12).map(c=>{const r=records.get(c.key);return '<tr><td><span class="sub">'+E(c.wr+' · #'+c.id)+'</span><b>'+E(r.finding||tr(c.issue))+'</b></td><td>'+badge(c.severity,"sev")+'</td><td>'+E(r.cap_owner||"—")+'</td><td>'+E(r.cap_due?dateFormat(r.cap_due):"—")+'</td><td>'+badge(r.cap_status)+'</td><td><button class="small" onclick="openCheck(\''+E(c.key)+'\',\'cap\')">CAP</button></td></tr>'}).join("")+'</tbody></table>'+(list.length?"":'<div class="empty"><strong>'+E(L("Chưa có Finding phù hợp","No matching findings","没有匹配的问题"))+'</strong><p>'+E(L("Các vi phạm được lưu trong phần đánh giá sẽ xuất hiện tại đây.","Findings saved during assessment appear here.","审核保存的问题将在此处显示。"))+'</p><button class="small" onclick="go(\'checks\')">'+E(L("Vào đánh giá","Open assessment","进入审核"))+'</button></div>')+'</div>'+pager(list,pages)}
+function capTable(list,pages){return '<div class="table-wrap"><table class="table cap-table"><thead><tr>'+[L("Finding / Mã WR","Finding / WR","问题 / WR"),L("Mức độ","Criticality","严重程度"),L("Người phụ trách","Owner","负责人"),L("Hạn cải thiện","Due date","整改期限"),L("Trạng thái","Status","状态"),""].map(h=>'<th>'+E(h)+'</th>').join("")+'</tr></thead><tbody>'+list.slice((page-1)*12,page*12).map(c=>{const r=records.get(c.key);return '<tr><td><span class="sub">'+E(c.wr+' · #'+c.id)+'</span><b>'+(r.finding?translatedText(r.finding):E(tr(c.issue)))+'</b></td><td>'+badge(c.severity,"sev")+'</td><td>'+E(r.cap_owner||"—")+'</td><td>'+E(r.cap_due?dateFormat(r.cap_due):"—")+'</td><td>'+badge(r.cap_status)+'</td><td><button class="small" onclick="openCheck(\''+E(c.key)+'\',\'cap\')">CAP</button></td></tr>'}).join("")+'</tbody></table>'+(list.length?"":'<div class="empty"><strong>'+E(L("Chưa có Finding phù hợp","No matching findings","没有匹配的问题"))+'</strong><p>'+E(L("Các vi phạm được lưu trong phần đánh giá sẽ xuất hiện tại đây.","Findings saved during assessment appear here.","审核保存的问题将在此处显示。"))+'</p><button class="small" onclick="go(\'checks\')">'+E(L("Vào đánh giá","Open assessment","进入审核"))+'</button></div>')+'</div>'+pager(list,pages)}
 function pager(list,pages){return '<div class="pager"><span class="muted">'+list.length+' '+E(L("mục","items","项"))+(pages>1?' · '+page+' / '+pages:"")+'</span>'+(pages>1?'<div><button class="small" '+(page<=1?"disabled":"")+' onclick="changePage(-1)">'+E(L("Trước","Previous","上一页"))+'</button><button class="small" '+(page>=pages?"disabled":"")+' onclick="changePage(1)">'+E(L("Tiếp","Next","下一页"))+'</button></div>':"")+'</div>'}
 function searchChanged(s){search=s;page=1;const a=$("search"),pos=a.selectionStart;renderTable();$("search").focus();$("search").setSelectionRange(pos,pos)}
 function clearSearch(){search="";page=1;renderTable()}
@@ -213,13 +319,13 @@ function renderDrawer(){
  const heading='<div class="drawer-head"><div><div class="chip">'+E(c.wr+' · Issue #'+c.id)+'</div><h2>'+E(isCap?L("Hành động khắc phục","Corrective action","整改行动"):L("Đánh giá câu hỏi","Assessment check","审核问题"))+'</h2></div><button onclick="closeDrawer()" aria-label="'+E(L("Đóng","Close","关闭"))+'">✕</button></div>';
  const tabs='<div class="drawer-tabs"><button class="'+(!isCap?"active":"")+'" onclick="switchDrawerMode(\'finding\')">'+E(L("Kết quả & Finding","Assessment & finding","审核结果与问题"))+'</button><button class="'+(isCap?"active":"")+'" '+(!canCap?"disabled":"")+' onclick="switchDrawerMode(\'cap\')">CAP'+(canCap?' · '+E(resultName(r.cap_status)):"")+'</button></div>';
  const original=lang!=="en"?'<details class="origin-detail"><summary>'+E(L("Nội dung tiếng Anh gốc","Original English text","英文原文"))+'</summary><div class="original-text">'+E(c.requirement.en)+'</div></details>':"";
- const summary='<section class="card drawer-summary"><div class="flex">'+badge(c.severity,"sev")+'<span class="muted">'+E(tr(c.clause))+'</span></div><div class="issue-detail" style="margin-top:9px">'+E(tr(c.issue))+'</div><div class="grid2" style="margin:13px 0"><div><span class="muted">'+E(L("Phương thức xác minh","Verification method","验证方式"))+'</span><div><b>'+E(tr(c.method))+'</b></div></div><div><span class="muted">'+E(L("Thời hạn đề xuất","Recommended completion","建议完成期限"))+'</span><div><b>'+E(tr(c.deadline))+'</b></div></div></div><details><summary>Workplace Requirement · '+E(c.wr)+'</summary><div class="req">'+E(tr(c.requirement))+'</div>'+original+'</details>'+(isCap?'<div class="fgroup"><label>'+E(L("Finding đã ghi nhận","Recorded finding","已记录问题"))+'</label><div class="req-text">'+E(r.finding)+'</div>'+(r.evidence?.length?'<div class="files">'+r.evidence.map(id=>'<a href="#" onclick="viewEvidence(\''+E(id)+'\');return false">'+E(fileMap.get(id)?.filename||id)+'</a>').join("")+'</div>':"")+'</div>':"")+'</section>';
- const finding='<section class="card"><div class="section-title"><h3>'+E(L("Kết quả đánh giá","Assessment result","审核结果"))+'</h3>'+(r?badge(r.result):"")+'</div>'+(!auditId?'<div class="notice">'+E(L("Chọn hoặc tạo kỳ đánh giá trước khi lưu.","Choose or create an audit before saving.","请先选择或创建审核后再保存。"))+'</div>':"")+'<div class="options">'+["pass","fail","na"].map(s=>'<button type="button" id="opt-'+s+'" class="'+(draft.result===s?"selected":"")+'" onclick="chooseResult(\''+s+'\')">'+E(resultName(s))+'</button>').join("")+'</div><label>'+E(L("Finding hoặc lý do không áp dụng","Finding or N/A reason","问题描述或不适用原因"))+'</label><textarea id="finding" oninput="draft.finding=this.value" placeholder="'+E(L("Mô tả tình trạng thực tế, địa điểm, phạm vi, mẫu kiểm tra…","Describe the observation, location, scope, sample…","描述实际情况、位置、范围、抽样…"))+'">'+E(draft.finding)+'</textarea><div class="fgroup"><label>'+E(L("Bằng chứng vi phạm (không bắt buộc)","Finding evidence (optional)","违规证据（选填）"))+'</label>'+uploadControl("finding")+'</div><div class="actions">'+(canCap?'<button onclick="switchDrawerMode(\'cap\')">'+E(L("Mở CAP","Open CAP","打开整改"))+'</button>':"")+'<button class="primary saveBtn" onclick="saveFinding()" '+(!auditId?"disabled":"")+'>'+E(L("Lưu kết quả","Save result","保存结果"))+'</button></div></section>';
+ const summary='<section class="card drawer-summary"><div class="flex">'+badge(c.severity,"sev")+'<span class="muted">'+E(tr(c.clause))+'</span></div><div class="issue-detail" style="margin-top:9px">'+E(tr(c.issue))+'</div><div class="grid2" style="margin:13px 0"><div><span class="muted">'+E(L("Phương thức xác minh","Verification method","验证方式"))+'</span><div><b>'+E(tr(c.method))+'</b></div></div><div><span class="muted">'+E(L("Thời hạn đề xuất","Recommended completion","建议完成期限"))+'</span><div><b>'+E(tr(c.deadline))+'</b></div></div></div><details><summary>Workplace Requirement · '+E(c.wr)+'</summary><div class="req">'+E(tr(c.requirement))+'</div>'+original+'</details>'+(isCap?'<div class="fgroup"><label>'+E(L("Finding đã ghi nhận","Recorded finding","已记录问题"))+'</label><div class="req-text">'+translatedText(r.finding)+'</div>'+(r.evidence?.length?'<div class="files">'+r.evidence.map(id=>'<a href="#" onclick="viewEvidence(\''+E(id)+'\');return false">'+E(fileMap.get(id)?.filename||id)+'</a>').join("")+'</div>':"")+'</div>':"")+'</section>';
+ const finding='<section class="card"><div class="section-title"><h3>'+E(L("Kết quả đánh giá","Assessment result","审核结果"))+'</h3>'+(r?badge(r.result):"")+'</div>'+(!auditId?'<div class="notice">'+E(L("Chọn hoặc tạo kỳ đánh giá trước khi lưu.","Choose or create an audit before saving.","请先选择或创建审核后再保存。"))+'</div>':"")+'<div class="options">'+["pass","fail","na"].map(s=>'<button type="button" id="opt-'+s+'" class="'+(draft.result===s?"selected":"")+'" onclick="chooseResult(\''+s+'\')">'+E(resultName(s))+'</button>').join("")+'</div><label>'+E(L("Finding hoặc lý do không áp dụng","Finding or N/A reason","问题描述或不适用原因"))+'</label>'+editableOriginal("finding",L("Mô tả tình trạng thực tế, địa điểm, phạm vi, mẫu kiểm tra…","Describe the observation, location, scope, sample…","描述实际情况、位置、范围、抽样…"))+'<div class="fgroup"><label>'+E(L("Bằng chứng vi phạm (không bắt buộc)","Finding evidence (optional)","违规证据（选填）"))+'</label>'+uploadControl("finding")+'</div><div class="actions">'+(canCap?'<button onclick="switchDrawerMode(\'cap\')">'+E(L("Mở CAP","Open CAP","打开整改"))+'</button>':"")+'<button class="primary saveBtn" onclick="saveFinding()" '+(!auditId?"disabled":"")+'>'+E(L("Lưu kết quả","Save result","保存结果"))+'</button></div></section>';
  $("drawer").className="modal-bg";
  $("drawer").innerHTML='<section class="drawer">'+heading+tabs+'<div class="drawer-body"><div id="conflictWarning" class="hidden"></div>'+summary+(isCap?capForm():finding)+'</div></section>';
  showConflict();
 }
-function capForm(){return '<section class="card" id="capSection"><div class="section-title"><h3 style="margin:0">'+E(L("Hành động khắc phục (CAP)","Corrective action plan (CAP)","纠正行动计划（CAP）"))+'</h3>'+badge(records.get(opened)?.cap_status||"open")+'</div><div class="notice">'+E(L("Phải tải tối thiểu 1 ảnh hoặc tệp chứng minh đã hoàn thành cải thiện trước khi lưu CAP.","At least 1 photo or file proving completed improvement is required to save CAP.","保存CAP前必须上传至少1份证明整改完成的图片或文件。"))+'</div>'+[["cap_root",L("Phân tích nguyên nhân gốc rễ","Root cause analysis","根本原因分析")],["cap_action",L("Hành động cải thiện","Corrective action","整改行动")]].map(([k,t])=>'<div class="fgroup"><label>'+E(t)+' *</label><textarea oninput="draft.'+k+'=this.value">'+E(draft[k])+'</textarea></div>').join("")+'<div class="fgroup"><label>'+E(L("Người phụ trách","Responsible person","负责人"))+' *</label><input value="'+E(draft.cap_owner)+'" oninput="draft.cap_owner=this.value"></div><div class="grid2 fgroup"><div><label>'+E(L("Hạn cải thiện","Due date","整改期限"))+' *</label><input type="date" value="'+E(draft.cap_due)+'" onchange="draft.cap_due=this.value"></div><div><label>'+E(L("Ngày hoàn thành thực tế","Actual completion date","实际完成日期"))+' *</label><input type="date" value="'+E(draft.cap_completed)+'" onchange="draft.cap_completed=this.value"></div></div><div class="fgroup"><label>'+E(L("Hình ảnh / bằng chứng hoàn thành","Completion photos / evidence","整改完成图片 / 证据"))+' *</label>'+uploadControl("cap")+'</div><div class="fgroup"><label>'+E(L("Trạng thái CAP","CAP status","整改状态"))+'</label><select onchange="draft.cap_status=this.value">'+["review","closed"].map(s=>'<option value="'+s+'" '+(draft.cap_status===s?"selected":"")+'>'+E(resultName(s))+'</option>').join("")+'</select></div><div class="actions"><button class="primary saveBtn" onclick="saveCAP()">'+E(L("Lưu CAP","Save CAP","保存CAP"))+'</button></div></section>'}
+function capForm(){return '<section class="card" id="capSection"><div class="section-title"><h3 style="margin:0">'+E(L("Hành động khắc phục (CAP)","Corrective action plan (CAP)","纠正行动计划（CAP）"))+'</h3>'+badge(records.get(opened)?.cap_status||"open")+'</div><div class="notice">'+E(L("Phải tải tối thiểu 1 ảnh hoặc tệp chứng minh đã hoàn thành cải thiện trước khi lưu CAP.","At least 1 photo or file proving completed improvement is required to save CAP.","保存CAP前必须上传至少1份证明整改完成的图片或文件。"))+'</div>'+[["cap_root",L("Phân tích nguyên nhân gốc rễ","Root cause analysis","根本原因分析")],["cap_action",L("Hành động cải thiện","Corrective action","整改行动")]].map(([k,t])=>'<div class="fgroup"><label>'+E(t)+' *</label>'+editableOriginal(k)+'</div>').join("")+'<div class="fgroup"><label>'+E(L("Người phụ trách","Responsible person","负责人"))+' *</label><input value="'+E(draft.cap_owner)+'" oninput="draft.cap_owner=this.value"></div><div class="grid2 fgroup"><div><label>'+E(L("Hạn cải thiện","Due date","整改期限"))+' *</label><input type="date" value="'+E(draft.cap_due)+'" onchange="draft.cap_due=this.value"></div><div><label>'+E(L("Ngày hoàn thành thực tế","Actual completion date","实际完成日期"))+' *</label><input type="date" value="'+E(draft.cap_completed)+'" onchange="draft.cap_completed=this.value"></div></div><div class="fgroup"><label>'+E(L("Hình ảnh / bằng chứng hoàn thành","Completion photos / evidence","整改完成图片 / 证据"))+' *</label>'+uploadControl("cap")+'</div><div class="fgroup"><label>'+E(L("Trạng thái CAP","CAP status","整改状态"))+'</label><select onchange="draft.cap_status=this.value">'+["review","closed"].map(s=>'<option value="'+s+'" '+(draft.cap_status===s?"selected":"")+'>'+E(resultName(s))+'</option>').join("")+'</select></div><div class="actions"><button class="primary saveBtn" onclick="saveCAP()">'+E(L("Lưu CAP","Save CAP","保存CAP"))+'</button></div></section>'}
 function chooseResult(s){draft.result=s;["pass","fail","na"].forEach(x=>$("opt-"+x).classList.toggle("selected",x===s))}
 function closeDrawer(){if(loading)return;opened="";draft=null;$("drawer").className="hidden";$("drawer").innerHTML=""}
 async function saveFinding(){if(loading)return;if(!draft.result)return toast(L("Chọn kết quả đánh giá.","Select an assessment result.","请选择审核结果。"),true);if((draft.result==="fail"||draft.result==="na")&&!draft.finding.trim())return report(new Error(draft.result==="fail"?"FINDING_REQUIRED":"NA_REASON"));await save(false)}
@@ -248,7 +354,7 @@ function renderGate(){
 async function checkAccount(){
  try{
   account=await api("/api/account");
-  if(account.state!=="approved"){if(account.state==="anonymous"){sessionToken="";sessionStorage.removeItem("smeta7-session")}for(const id of ["sidebar","auditbar","metrics","content","drawer"]){$(id).innerHTML=""}catalog=[];audits=[];auditId="";records.clear();fileMap.clear();revision="0:0:0";if(syncTimer){clearInterval(syncTimer);syncTimer=null}renderGate();return}
+  if(account.state!=="approved"){clearTranslationMemory();if(account.state==="anonymous"){sessionToken="";sessionStorage.removeItem("smeta7-session")}for(const id of ["sidebar","auditbar","metrics","content","drawer"]){$(id).innerHTML=""}catalog=[];audits=[];auditId="";records.clear();fileMap.clear();revision="0:0:0";if(syncTimer){clearInterval(syncTimer);syncTimer=null}renderGate();return}
   $("accessGate").className="hidden";document.querySelector(".app").classList.remove("hidden");
   if(!catalog.length)catalog=await api("/api/catalog");
   await loadAudits(auditId);
@@ -305,5 +411,6 @@ function renderMembers(){
 async function init(){await checkAccount()}
 document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&account?.state==="approved")syncShared()});
 window.addEventListener("focus",()=>{if(account?.state==="approved")syncShared()});
+new MutationObserver(queueTranslationScan).observe(document.body,{childList:true,subtree:true});
 init();
 </script></body></html>
